@@ -30,13 +30,56 @@ submodule_paths() {
     while IFS= read -r -d '' entry; do printf '%s\0' "${entry#*$'\n'}"; done
 }
 
-# submodule_url <checkout> <path>: the URL registered for the submodule at <path>
-submodule_url() {
+# submodule_name <checkout> <path>: the name .gitmodules gives the submodule at <path>
+submodule_name() {
   local key
   key=$(git -C "$1" config --file .gitmodules --name-only --fixed-value \
     --get-regexp '^submodule\..*\.path$' "$2") || return
   key=${key%%$'\n'*}
-  git -C "$1" config "${key%.path}.url"
+  key=${key#submodule.}
+  printf '%s\n' "${key%.path}"
+}
+
+# submodule_url <checkout> <path>: the URL registered for the submodule at <path>
+submodule_url() {
+  local name
+  name=$(submodule_name "$1" "$2") || return
+  git -C "$1" config "submodule.$name.url"
+}
+
+# populate <checkout> <path> <clone-source> [<reference>]: clone the submodule at
+# <path> and check out its pinned commit, linking it into the worktree last.
+#
+# git submodule update writes <path>/.git before it starts cloning, so for the
+# whole clone the submodule looks populated while its repository is still
+# incomplete, and any Git command run in the worktree meanwhile (a checkout of
+# the branch the worktree was made for, say) dies with "not a git repository".
+# Instead, clone straight into the submodule's Git directory, check the files
+# out from there, and only then write the .git file that makes Git see it.
+populate() {
+  local root=$1 path=$2 src=$3 ref=${4:-} url sha git_dir tmp
+  local -a reference=()
+  [[ -n $ref ]] && reference=(--reference "$ref")
+  url=$(submodule_url "$root" "$path") || return
+  sha=$(git -C "$root" rev-parse ":$path") || return
+  git_dir=$(git -C "$root" rev-parse --absolute-git-dir)/modules/$(submodule_name "$root" "$path") || return
+  # A Git directory without a .git file is left over from an interrupted run,
+  # or from git submodule deinit: reuse it, never replace it.
+  if [[ ! -d $git_dir ]]; then
+    mkdir -p "$(dirname "$git_dir")" && tmp=$(mktemp -d) || return
+    git -c protocol.file.allow=always clone --quiet --no-checkout "${reference[@]}" \
+      --separate-git-dir "$git_dir" "$src" "$tmp/checkout" || { rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    git --git-dir="$git_dir" remote set-url origin "$url" || return
+  fi
+  git --git-dir="$git_dir" cat-file -e "$sha^{commit}" 2>/dev/null ||
+    git --git-dir="$git_dir" fetch --quiet origin "$sha" || return
+  mkdir -p "$root/$path" &&
+    git --git-dir="$git_dir" config core.worktree "$root/$path" &&
+    git --git-dir="$git_dir" checkout --quiet --detach "$sha" || return
+  echo "Submodule path '$path': checked out '$sha'"
+  printf 'gitdir: %s\n' "$git_dir" >"$root/$path/.git.bootstrap" &&
+    mv "$root/$path/.git.bootstrap" "$root/$path/.git"
 }
 
 # reachable <git-dir> <commit>: whether one of the repository's refs reaches <commit>
@@ -55,14 +98,11 @@ init_one() {
     url=$(submodule_url "$root" "$path") || url=
     if [[ -n $url ]] && reachable "$ref_git" "$(git -C "$root" rev-parse ":$path")"; then
       echo "==> $root/$path (from $ref_root/$path)"
-      # Git percent-decodes file:// URLs, and -c splits at the first "=".
-      src=${ref_git//%/%25}
-      src=file://${src//=/%3D}
-      # Redirect the clone to the main checkout's copy. The clone still
-      # records the real URL as its origin, and --no-fetch keeps the checkout
-      # from going back to that remote for a commit it already has.
-      git -C "$root" -c protocol.file.allow=always -c "url.$src.insteadOf=$url" \
-        submodule update --init --no-fetch --reference "$ref_root/$path" -- "$path" || return
+      # Git percent-decodes file:// URLs.
+      src=file://${ref_git//%/%25}
+      # Clone from the main checkout's copy. populate still records the real
+      # URL as origin, and doesn't go back to it for a commit it already has.
+      populate "$root" "$path" "$src" "$ref_root/$path" || return
       # The clone took the main checkout's local branches as its
       # remote-tracking branches; mirror its remote-tracking branches instead.
       git -C "$root/$path" -c protocol.file.allow=always fetch --quiet --prune --no-tags "$src" \
@@ -71,11 +111,11 @@ init_one() {
         git -C "$root/$path" symbolic-ref refs/remotes/origin/HEAD "$head"
     else
       echo "==> $root/$path (reference: $ref_root/$path)"
-      git -C "$root" submodule update --init --reference "$ref_root/$path" -- "$path" || return
+      populate "$root" "$path" "$url" "$ref_root/$path" || return
     fi
   else
     echo "==> $root/$path"
-    git -C "$root" submodule update --init -- "$path" || return
+    populate "$root" "$path" "$(submodule_url "$root" "$path")" || return
   fi
   [[ -f $root/$path/.gitmodules ]] || return 0
   # Register the nested submodules first, so that their URLs are known.
@@ -85,7 +125,7 @@ init_one() {
   submodule_paths "$root/$path" |
     xargs -0 -r -P "$JOBS" -I{} bash -c 'init_one "$@"' _ "$ref_root/$path" "$root/$path" {}
 }
-export -f init_one submodule_paths submodule_url reachable
+export -f init_one populate submodule_paths submodule_name submodule_url reachable
 
 quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 

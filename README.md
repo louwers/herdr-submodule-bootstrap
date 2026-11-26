@@ -27,7 +27,12 @@ When you create a worktree from Herdr (**New worktree** in the sidebar, or
 1. The plugin runs the setup in the new workspace's first pane. The prompt
    comes back once the submodules are ready, so anything you type there in the
    meantime, such as starting an agent or a build, runs after the setup.
-   Other panes you open in that workspace don't wait.
+   Other panes you open in that workspace don't wait, and neither does
+   `herdr worktree create`: Herdr doesn't wait for event hooks. The worktree is
+   safe to use straight away, though. Each submodule only becomes visible to
+   Git once it is completely cloned and checked out, so a checkout or fetch
+   that runs during the setup sees it either empty or complete, never half
+   cloned.
 2. Each submodule, nested submodules included, is cloned from the same
    submodule in the main checkout, with up to 8 top-level submodules cloning
    at once. The clone shares the main checkout's objects through Git
@@ -37,9 +42,9 @@ When you create a worktree from Herdr (**New worktree** in the sidebar, or
 3. If the main checkout doesn't have the commit a submodule is pinned to, such
    as a submodule bump on a branch that you haven't checked out yet, that
    submodule is cloned from its own remote with
-   `git submodule update --init --reference <main checkout>/<path>`. Only
-   objects that the main checkout lacks are downloaded. Submodules that aren't
-   checked out in the main checkout are cloned normally.
+   `--reference <main checkout>/<path>`. Only objects that the main checkout
+   lacks are downloaded. Submodules that aren't checked out in the main
+   checkout are cloned normally.
 4. Submodules that are already checked out are left alone, so running the
    setup again is harmless.
 
